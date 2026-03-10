@@ -1,0 +1,201 @@
+import os
+from flask import Flask, request, Response
+from twilio.twiml.voice_response import VoiceResponse, Gather
+from twilio.rest import Client as TwilioClient
+import anthropic
+from dotenv import load_dotenv
+
+load_dotenv()
+app = Flask(__name__)
+
+anthropic_client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+twilio_client = TwilioClient(os.environ["TWILIO_ACCOUNT_SID"], os.environ["TWILIO_AUTH_TOKEN"])
+
+BUSINESS = {
+    "name": os.environ.get("BUSINESS_NAME", "My Business"),
+    "hours": os.environ.get("BUSINESS_HOURS", "Monday to Friday, 9 AM to 6 PM"),
+    "location": os.environ.get("BUSINESS_LOCATION", "123 Main Street"),
+    "faqs": {
+        "hours":    os.environ.get("BUSINESS_HOURS", "We are open Monday to Friday, 9 AM to 6 PM."),
+        "location": os.environ.get("BUSINESS_LOCATION", "We are at 123 Main Street."),
+        "pricing":  os.environ.get("BUSINESS_PRICING", "Please contact us for pricing details."),
+        "services": os.environ.get("BUSINESS_SERVICES", "We offer a range of professional services."),
+    }
+}
+
+VOICE = os.environ.get("AGENT_VOICE", "Polly.Joanna")
+
+TOOLS = [
+    {
+        "name": "answer_faq",
+        "description": "Answer a frequently asked question about the business.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "topic": {
+                    "type": "string",
+                    "enum": ["hours", "location", "pricing", "services"]
+                }
+            },
+            "required": ["topic"]
+        }
+    },
+    {
+        "name": "book_appointment",
+        "description": "Book an appointment for the caller.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name":   {"type": "string"},
+                "phone":  {"type": "string"},
+                "date":   {"type": "string", "description": "YYYY-MM-DD"},
+                "time":   {"type": "string", "description": "HH:MM 24h"},
+                "reason": {"type": "string"}
+            },
+            "required": ["name", "phone", "date", "time", "reason"]
+        }
+    },
+    {
+        "name": "transfer_to_human",
+        "description": "Transfer the call to a human agent.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"reason": {"type": "string"}},
+            "required": ["reason"]
+        }
+    },
+    {
+        "name": "send_followup_sms",
+        "description": "Send a follow-up SMS to the caller.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "to":      {"type": "string"},
+                "message": {"type": "string"}
+            },
+            "required": ["to", "message"]
+        }
+    }
+]
+
+def execute_tool(name, inputs):
+    if name == "answer_faq":
+        return BUSINESS["faqs"].get(inputs["topic"], "I don't have that info right now.")
+    elif name == "book_appointment":
+        conf = f"APT-{abs(hash(inputs['phone'] + inputs['date'])) % 99999:05d}"
+        return f"Appointment confirmed for {inputs['name']} on {inputs['date']} at {inputs['time']}. Confirmation: {conf}."
+    elif name == "transfer_to_human":
+        human = os.environ.get("HUMAN_AGENT_PHONE", "")
+        if human:
+            return f"__TRANSFER__{human}"
+        return "No human agents available right now. We'll call you back soon."
+    elif name == "send_followup_sms":
+        try:
+            twilio_client.messages.create(
+                body=inputs["message"],
+                from_=os.environ["TWILIO_PHONE_NUMBER"],
+                to=inputs["to"]
+            )
+            return "SMS sent successfully."
+        except Exception as e:
+            return f"SMS failed: {str(e)}"
+
+call_sessions = {}
+
+def run_agent(message, history):
+    history.append({"role": "user", "content": message})
+    transfer_to = None
+
+    system = f"""You are a warm, friendly, energetic and professional AI receptionist for {BUSINESS['name']}.
+
+Your personality:
+- Professional but approachable
+- Friendly and energetic — make callers feel welcome
+- Empathetic — acknowledge their needs before jumping to answers
+- Concise — this is a phone call, keep responses short and clear
+
+Always:
+- Greet callers warmly
+- Use the tools provided to answer questions and book appointments
+- Offer to send a follow-up SMS after booking
+- Transfer to a human if you cannot help
+"""
+
+    while True:
+        resp = anthropic_client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=512,
+            system=system,
+            tools=TOOLS,
+            messages=history
+        )
+        history.append({"role": "assistant", "content": resp.content})
+
+        if resp.stop_reason == "end_turn":
+            text = " ".join(b.text for b in resp.content if hasattr(b, "text"))
+            return text, transfer_to, history
+
+        tool_results = []
+        for block in resp.content:
+            if block.type == "tool_use":
+                result = execute_tool(block.name, block.input)
+                if isinstance(result, str) and result.startswith("__TRANSFER__"):
+                    transfer_to = result.replace("__TRANSFER__", "")
+                    result = "Let me transfer you to one of our team members right away. Please hold!"
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": result
+                })
+        history.append({"role": "user", "content": tool_results})
+
+@app.route("/", methods=["GET"])
+def home():
+    return f"✅ {BUSINESS['name']} Call Agent is running!", 200
+
+@app.route("/voice/incoming", methods=["POST"])
+def incoming_call():
+    call_sid = request.form.get("CallSid")
+    caller = request.form.get("From", "")
+    call_sessions[call_sid] = {"history": [], "caller": caller}
+
+    r = VoiceResponse()
+    g = Gather(input="speech", action="/voice/respond", method="POST", speechTimeout="auto", language="en-US")
+    g.say(
+        f"Hello! Thank you so much for calling {BUSINESS['name']}! "
+        "I'm your AI assistant and I'm here to help. What can I do for you today?",
+        voice=VOICE
+    )
+    r.append(g)
+    r.redirect("/voice/incoming")
+    return Response(str(r), mimetype="text/xml")
+
+@app.route("/voice/respond", methods=["POST"])
+def respond():
+    call_sid = request.form.get("CallSid")
+    speech = request.form.get("SpeechResult", "")
+    session = call_sessions.get(call_sid, {"history": [], "caller": ""})
+
+    text, transfer_to, history = run_agent(speech, session["history"])
+    call_sessions[call_sid]["history"] = history
+
+    r = VoiceResponse()
+    if transfer_to:
+        r.say(text, voice=VOICE)
+        r.dial(transfer_to)
+    else:
+        g = Gather(input="speech", action="/voice/respond", method="POST", speechTimeout="auto", language="en-US")
+        g.say(text, voice=VOICE)
+        r.append(g)
+
+    return Response(str(r), mimetype="text/xml")
+
+@app.route("/voice/status", methods=["POST"])
+def status():
+    call_sid = request.form.get("CallSid")
+    call_sessions.pop(call_sid, None)
+    return "", 204
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
